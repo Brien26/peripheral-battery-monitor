@@ -4,6 +4,8 @@
 
 A tiny, low-memory Windows tray tool that monitors wireless peripheral (keyboard, mouse) battery levels and warns you before they run out.
 
+![Taskbar battery bar: Keyboard 100%, Mouse 56%](docs/taskbar-bar.png)
+
 > Status: v0.2 built (taskbar battery bar + dual tray icons). The battery protocols are verified on real hardware (AULA F108 keyboard 100%, SC580 mouse 56%, measured 2026-12-12, checksums matched).
 
 ## Supported devices
