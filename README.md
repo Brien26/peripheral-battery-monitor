@@ -1,50 +1,52 @@
 # peripheral-battery-monitor
 
-一个小体积、低内存的 Windows 托盘工具，监控无线外设（键盘、鼠标等）的电量，低电量时提醒充电。
+**English** | [简体中文](README.zh-CN.md)
 
-> 状态：v0.2 已建成（任务栏电量条 + 双托盘图标），电量协议已在真实设备上验证（狼蛛 F108 键盘 100%、SC580 鼠标 56%，2026-12-12 实机读数，校验和吻合）。托盘行为与内存占用待实机确认。
+A tiny, low-memory Windows tray tool that monitors wireless peripheral (keyboard, mouse) battery levels and warns you before they run out.
 
-## 已支持设备
+> Status: v0.2 built (taskbar battery bar + dual tray icons). The battery protocols are verified on real hardware (AULA F108 keyboard 100%, SC580 mouse 56%, measured 2026-12-12, checksums matched).
 
-| 设备 | 连接 | 接收器 | 协议 |
+## Supported devices
+
+| Device | Connection | Receiver | Protocol |
 | --- | --- | --- | --- |
-| 狼蛛（AULA）F108 键盘 | 2.4G | `3554:FA09`（Compx） | Report `0x13`、命令 `0x4A`、和校验 |
-| 狼蛛（AULA）SC580 鼠标 | 2.4G | `089D:062F`（llTECH） | 命令 `0x30`（设备信息）、和校验 |
+| AULA F108 keyboard | 2.4G | `3554:FA09` (Compx) | Report `0x13`, command `0x4A`, sum checksum |
+| AULA SC580 mouse | 2.4G | `089D:062F` (llTECH) | Command `0x30` (device info), sum checksum |
 
-只发送白名单只读查询帧，不改任何设备设置。
+Only whitelisted read-only query frames are sent. No device settings are ever changed.
 
-## 功能
+## Features
 
-- 任务栏电量条：两台电量直接写在任务栏托盘区左侧（「键盘 100%  鼠标 56%」），百分比按电量变色，可在菜单关闭
-- 双托盘图标：键盘、鼠标各一个，图形下带电量数字，各自悬停看对应设备
-- 左键单击（图标或电量条）弹气泡看详细状态；右键菜单：立即刷新、开机自启、任务栏电量条开关、退出
-- 启动即查，之后每 5 分钟轮询；平时阻塞等待，空闲 CPU 为零
-- 电量 ≤20% 且电池供电时气泡提醒，同一设备只提醒一次，充电或回升后重置
-- 设备休眠/离线时保留上次读数并标注时间；充电时显示「充电中」，不把恒报的 100% 当真实电量
-- 单实例运行，重复启动自动退出
+- **Taskbar battery bar**: both levels written directly on the taskbar, left of the tray area ("Keyboard 100%  Mouse 56%"), percentages colour-coded by level; can be turned off in the menu
+- **Dual tray icons**: one for the keyboard, one for the mouse, each with its percentage under the glyph; hover shows that device
+- Left-click (icon or bar) for a detail balloon; right-click menu: Refresh now, Start with Windows, Taskbar bar toggle, Exit
+- Queries on startup, then every 5 minutes; otherwise blocks waiting, zero idle CPU
+- Low-battery balloon at ≤20% on battery power, once per device, reset after charging or recovering
+- Sleeping/offline devices keep their last reading with a timestamp; while charging it shows "Charging" instead of the fixed 100% these devices report
+- Single instance; a second launch exits immediately
 
-## 设计目标
+## Design goals
 
-- **单文件 exe**，免安装、免运行时，拷过去双击就跑（v0.2 实测约 297KB）
-- 体积目标 **≤2MB**，空闲内存目标 **≤10MB**
-- 只有一个托盘进程，不装后台服务
-- 读不到电量的设备如实标注，不编造数字
+- **Single-file exe**, no installer, no runtime — copy it and double-click (v0.2 measures ~297 KB)
+- Size target **≤2 MB**, idle memory target **≤10 MB**
+- One tray process only, no background service
+- Devices that cannot report battery are shown honestly; no invented numbers
 
-## 路线
+## Roadmap
 
-1. ✅ 诊断探针：枚举 HID 设备 VID/PID，锁定接收器协议
-2. ✅ MVP：狼蛛 F108 / SC580 电量读取 + 托盘显示 + 低电量提醒
-3. 通用通道：Windows 蓝牙电量属性 / BLE Battery Service
-4. 更多品牌：按需求逐个适配 2.4G 私有协议
+1. ✅ Diagnostic probe: enumerate HID VID/PIDs, pin down receiver protocols
+2. ✅ MVP: AULA F108 / SC580 battery reading + tray display + low-battery warning
+3. Generic channel: Windows Bluetooth battery property / BLE Battery Service
+4. More brands: adapt 2.4G vendor protocols on demand
 
-## 技术选型
+## Tech
 
-Rust + 原生 Win32 API，零外部依赖、手写 FFI，不带 Electron / WebView / UI 框架。
+Rust + native Win32 API, zero external dependencies, hand-written FFI. No Electron / WebView / UI framework.
 
-详细设计见 [DESIGN.md](DESIGN.md)。
+Design notes (Chinese): [DESIGN.md](DESIGN.md).
 
-## 已知限制
+## Known limitations
 
-- 部分廉价外设不上报电量，任何工具都读不到
-- 2.4G 设备没有通用电量协议，必须逐品牌、逐方案适配
-- 两台设备充电时电量恒报 100%，只能显示充电状态，无法显示真实百分比
+- Some cheap peripherals never report battery; no tool can read them
+- 2.4G devices have no generic battery protocol; each vendor scheme needs its own adapter
+- Both supported devices report a fixed 100% while charging, so only the charging state can be shown, not a true percentage
