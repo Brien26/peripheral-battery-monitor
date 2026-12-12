@@ -11,6 +11,12 @@ autobins = false
 name = "probe"
 path = "src/bin/probe.rs"
 
+# Battery read test: whitelisted read-only queries to the F108 / SC580
+# vendor collections, raw frames printed for on-device verification.
+[[bin]]
+name = "readtest"
+path = "src/bin/readtest.rs"
+
 # Zero external dependencies on purpose: the probe talks to Win32
 # (setupapi.dll / hid.dll) through hand-written FFI declarations, which
 # keeps the exe small and the import table limited to system DLLs.
