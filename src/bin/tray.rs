@@ -52,6 +52,7 @@ mod win {
 
     // Window messages
     const WM_PAINT: u32 = 0x000F;
+    const WM_SHOWWINDOW: u32 = 0x0018;
     const WM_ERASEBKGND: u32 = 0x0014;
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
@@ -1039,12 +1040,31 @@ mod win {
         }
     }
 
+    fn window_class_is(hwnd: Hwnd, names: &[&str]) -> bool {
+        unsafe {
+            let mut buf = [0u16; 64];
+            let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if n <= 0 {
+                return false;
+            }
+            let class = String::from_utf16_lossy(&buf[..n as usize]);
+            names.iter().any(|name| class == *name)
+        }
+    }
+
     fn fullscreen_foreground() -> bool {
         unsafe {
-            // Shell notification state: D3D fullscreen / presentation.
+            // Shell notification state. QUNS values (shellapi.h):
+            // 1 not present, 2 busy, 3 running D3D full-screen,
+            // 4 presentation mode, 5 accepts notifications,
+            // 6 quiet time, 7 app. Only 3 and 4 mean "do not draw
+            // over the foreground app".
+            const QUNS_RUNNING_D3D_FULL_SCREEN: i32 = 3;
+            const QUNS_PRESENTATION_MODE: i32 = 4;
             let mut state = 0i32;
             if SHQueryUserNotificationState(&mut state) == 0
-                && (state == 3 || state == 4)
+                && (state == QUNS_RUNNING_D3D_FULL_SCREEN
+                    || state == QUNS_PRESENTATION_MODE)
             {
                 return true;
             }
@@ -1053,12 +1073,29 @@ mod win {
                 || fg == GetDesktopWindow()
                 || fg == GetShellWindow()
                 || fg as isize == BAR_HWND.load(Ordering::SeqCst)
+                || fg as isize == MAIN_HWND.load(Ordering::SeqCst)
             {
                 return false;
             }
-            // Foreground window covering its whole monitor = fullscreen
-            // (games, video). Maximised windows leave the taskbar
-            // strip uncovered, so they don't match.
+            // Shell surfaces are never a fullscreen app. In
+            // particular WorkerW (desktop icons / wallpaper host)
+            // covers the whole monitor and becomes the foreground
+            // window after clicking the desktop; the old check
+            // mistook it for a fullscreen app and hid the bar
+            // until some other window took focus.
+            if window_class_is(
+                fg,
+                &[
+                    "Progman",
+                    "WorkerW",
+                    "Shell_TrayWnd",
+                    "Shell_SecondaryTrayWnd",
+                    "PeripheralBatteryMonitorBar",
+                    "#32768", // popup menu
+                ],
+            ) {
+                return false;
+            }
             let mut rect = Rect::default();
             if GetWindowRect(fg, &mut rect) == 0 {
                 return false;
@@ -1073,10 +1110,46 @@ mod win {
                 return false;
             }
             let m = info.monitor_rect;
-            rect.left <= m.left
+            let covers_monitor = rect.left <= m.left
                 && rect.top <= m.top
                 && rect.right >= m.right
-                && rect.bottom >= m.bottom
+                && rect.bottom >= m.bottom;
+            if !covers_monitor {
+                return false;
+            }
+            // A maximised ordinary window covers the work area but
+            // leaves the taskbar strip visible; only treat the
+            // window as fullscreen if it also extends past the
+            // work area over where the taskbar sits.
+            let work = info.work_rect;
+            if rect.bottom <= work.bottom + 2 && work.bottom < m.bottom {
+                return false;
+            }
+            // Fullscreen apps (games, F11 video) are borderless;
+            // a captioned window covering the monitor is a
+            // maximised app with the taskbar auto-hidden or similar,
+            // not something the bar must yield to.
+            const GWL_STYLE: i32 = -16;
+            const WS_CAPTION: isize = 0x00C0_0000;
+            if GetWindowLongPtrW(fg, GWL_STYLE) & WS_CAPTION != 0 {
+                return false;
+            }
+            // Only hide for fullscreen on the monitor that carries
+            // the taskbar (and thus the bar).
+            let taskbar = FindWindowW(wide_null("Shell_TrayWnd").as_ptr(), std::ptr::null());
+            if !taskbar.is_null() {
+                let mut tb = Rect::default();
+                if GetWindowRect(taskbar, &mut tb) != 0 {
+                    let overlaps = tb.left < m.right
+                        && tb.right > m.left
+                        && tb.top < m.bottom
+                        && tb.bottom > m.top;
+                    if !overlaps {
+                        return false;
+                    }
+                }
+            }
+            true
         }
     }
 
@@ -1132,10 +1205,17 @@ mod win {
                 tb.right - (220 * dpi as i32) / 96
             } else {
                 let mut nr = Rect::default();
-                if GetWindowRect(notify, &mut nr) == 0 {
-                    return;
+                if GetWindowRect(notify, &mut nr) == 0
+                    || nr.left <= tb.left
+                    || nr.left > tb.right
+                {
+                    // Transient/garbled notify rect (Explorer
+                    // relayout): fall back instead of parking the
+                    // bar somewhere invisible.
+                    tb.right - (220 * dpi as i32) / 96
+                } else {
+                    nr.left - gap
                 }
-                nr.left - gap
             };
             let width = measure_bar_width(dpi);
             let height = tb.bottom - tb.top;
@@ -1148,7 +1228,19 @@ mod win {
                 *cache = Some(rect);
                 changed
             };
-            if changed || force || IsWindowVisible(bar) == 0 {
+            // Self-heal on every 2 s check. The taskbar itself is a
+            // topmost window: clicking it or an Explorer redraw can
+            // raise Shell_TrayWnd above this overlay, leaving the
+            // bar visible-but-covered with an unchanged rect. The
+            // old code only called SetWindowPos when the rect
+            // changed / forced / invisible, so a covered bar never
+            // came back until the user toggled the menu switch.
+            // Re-asserting HWND_TOPMOST (no move/size/activate)
+            // each tick costs nothing and restores the z-order;
+            // a hidden bar is shown and repainted the same way, so
+            // recovery never depends on the user.
+            let was_hidden = IsWindowVisible(bar) == 0;
+            if changed || force || was_hidden {
                 SetWindowPos(
                     bar,
                     -1isize as Hwnd, // HWND_TOPMOST
@@ -1159,6 +1251,18 @@ mod win {
                     0x0010 | 0x0040, // SWP_NOACTIVATE | SWP_SHOWWINDOW
                 );
                 InvalidateRect(bar, std::ptr::null(), 1);
+            } else {
+                SetWindowPos(
+                    bar,
+                    -1isize as Hwnd, // HWND_TOPMOST
+                    0,
+                    0,
+                    0,
+                    0,
+                    // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+                    // | SWP_SHOWWINDOW
+                    0x0001 | 0x0002 | 0x0010 | 0x0040,
+                );
             }
         }
     }
@@ -1225,6 +1329,15 @@ mod win {
         match msg {
             WM_PAINT => {
                 paint_bar(hwnd);
+                0
+            }
+            WM_SHOWWINDOW => {
+                // Colour-key layered window: force a full repaint
+                // whenever it (re)appears so stale/blank pixels
+                // can never leave an invisible-but-shown bar.
+                if wparam != 0 {
+                    InvalidateRect(hwnd, std::ptr::null(), 1);
+                }
                 0
             }
             WM_ERASEBKGND => 1,
@@ -2061,6 +2174,8 @@ mod win {
         fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
         fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
         fn GetForegroundWindow() -> Hwnd;
+        fn GetClassNameW(hwnd: Hwnd, class_name: *mut u16, max_count: i32) -> i32;
+        fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
         fn GetDesktopWindow() -> Hwnd;
         fn GetShellWindow() -> Hwnd;
         fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Handle;

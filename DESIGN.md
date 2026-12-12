@@ -75,3 +75,4 @@
 - 全屏隐藏：SHQueryUserNotificationState 为 D3D 全屏/演示模式，或前台窗口覆盖整个显示器时隐藏，退出后 2 秒检查恢复
 - 交互：左键立即刷新+气泡详情，右键同一菜单（立即刷新/开机自启/任务栏电量条开关/退出）；开关默认开，持久化 HKCU\Software\PeripheralBatteryMonitor\TaskbarBar（REG_DWORD）
 - exe 304,128 字节（约 297KB），只依赖系统 DLL；实机位置遮挡、DPI、内存占用待用户验证
+- 2026-12-12 晚修复「电量条自己消失」：根因一是 Z 序——任务栏本身是 topmost 窗口，点击任务栏/Explorer 重绘会把 Shell_TrayWnd 抬到 overlay 之上，而旧代码只在矩形变化/强制/不可见时才 SetWindowPos，visible-but-covered 状态永不恢复，只能靠菜单开关强制刷新；根因二是全屏误判——WorkerW（桌面图标/壁纸宿主）覆盖整个显示器且点桌面后成为前台窗口，旧检测只排除 Progman，把桌面判成全屏而隐藏。修复：2 秒检查每轮都 SetWindowPos(HWND_TOPMOST, NOMOVE|NOSIZE|NOACTIVATE|SHOWWINDOW) 自愈置顶、隐藏则显示并重绘；全屏检测排除 Progman/WorkerW/Shell_TrayWnd 等 shell 窗口类，要求覆盖显示器+越过工作区盖住任务栏+无 WS_CAPTION 边框+与任务栏同屏，QUNS 只认 3（D3D 全屏）/4（演示模式）；TrayNotifyWnd 矩形异常时回退定位；WM_SHOWWINDOW 强制重绘。修复后 exe 304,640 字节，待用户实机验证不再消失
