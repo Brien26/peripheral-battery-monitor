@@ -17,6 +17,12 @@ path = "src/bin/probe.rs"
 name = "readtest"
 path = "src/bin/readtest.rs"
 
+# Tray app v0.1: GUI subsystem, native Win32 tray icon, 5-minute
+# polling of the F108 / SC580 receivers, low-battery balloons.
+[[bin]]
+name = "peripheral-battery-monitor"
+path = "src/bin/tray.rs"
+
 # Zero external dependencies on purpose: the probe talks to Win32
 # (setupapi.dll / hid.dll) through hand-written FFI declarations, which
 # keeps the exe small and the import table limited to system DLLs.
