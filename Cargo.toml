@@ -1,0 +1,23 @@
+[package]
+name = "peripheral-battery-monitor"
+version = "0.1.0"
+edition = "2021"
+description = "Tiny Windows tray tool to monitor battery levels of wireless peripherals"
+autobins = false
+
+# Step 0: read-only HID diagnostic probe. The tray app binary will be
+# added later once the receiver protocols are identified.
+[[bin]]
+name = "probe"
+path = "src/bin/probe.rs"
+
+# Zero external dependencies on purpose: the probe talks to Win32
+# (setupapi.dll / hid.dll) through hand-written FFI declarations, which
+# keeps the exe small and the import table limited to system DLLs.
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
