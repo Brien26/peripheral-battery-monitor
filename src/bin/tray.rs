@@ -10,8 +10,10 @@
 //! FFI, no UI framework, no WebView. The UI thread blocks in
 //! GetMessage; a worker thread performs HID queries (at startup, every
 //! 5 minutes via a UI timer, and on manual refresh) so the tray never
-//! stalls. Single instance via a named mutex. Tray icon is drawn with
-//! GDI at runtime; no image resources are shipped.
+//! stalls. Single instance via a named mutex. Two tray icons (keyboard
+//! glyph + level, mouse glyph + level) and an optional taskbar text
+//! bar left of the notification area show both levels at a glance;
+//! all graphics are drawn with GDI at runtime, no image resources.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -49,6 +51,8 @@ mod win {
     const HWND_MESSAGE: Hwnd = -3isize as Hwnd;
 
     // Window messages
+    const WM_PAINT: u32 = 0x000F;
+    const WM_ERASEBKGND: u32 = 0x0014;
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
     const WM_COMMAND: u32 = 0x0111;
@@ -61,11 +65,14 @@ mod win {
     const WM_APP_TRAY: u32 = WM_APP + 2; // tray icon callback
 
     const TIMER_ID: usize = 1;
+    const TIMER_ID_BAR: usize = 2;
     const POLL_INTERVAL_MS: u32 = 5 * 60 * 1000;
+    const BAR_CHECK_MS: u32 = 2000;
 
     const ID_REFRESH: usize = 1001;
     const ID_AUTOSTART: usize = 1002;
     const ID_EXIT: usize = 1003;
+    const ID_BAR: usize = 1004;
 
     // Shell_NotifyIcon
     const NIM_ADD: u32 = 0x0000_0000;
@@ -90,6 +97,7 @@ mod win {
     const KEY_QUERY_VALUE: u32 = 0x0001;
     const KEY_SET_VALUE: u32 = 0x0002;
     const REG_SZ: u32 = 1;
+    const REG_DWORD: u32 = 4;
     const ERROR_SUCCESS: i32 = 0;
     const ERROR_ALREADY_EXISTS: u32 = 183;
 
@@ -158,6 +166,23 @@ mod win {
             }
         }
 
+        /// Percent text + colour for icons / taskbar bar.
+        /// Charging shows the last real level (never the pinned 100).
+        fn level_display(&self) -> (String, u32) {
+            match self.status {
+                Status::Battery(level) => (format!("{}", level), level_color(level)),
+                Status::Charging => match self.last_level {
+                    Some(level) => (format!("{}", level), rgb(0x42, 0xA5, 0xF5)),
+                    None => ("--".to_string(), rgb(0x42, 0xA5, 0xF5)),
+                },
+                Status::Full => ("100".to_string(), rgb(0x42, 0xA5, 0xF5)),
+                Status::Unknown | Status::Offline => match self.last_level {
+                    Some(level) => (format!("{}", level), rgb(0x9E, 0x9E, 0x9E)),
+                    None => ("--".to_string(), rgb(0x9E, 0x9E, 0x9E)),
+                },
+            }
+        }
+
         fn detail(&self) -> String {
             match self.status {
                 Status::Battery(level) => {
@@ -206,7 +231,11 @@ mod win {
     }
 
     static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
-    static CURRENT_ICON: AtomicIsize = AtomicIsize::new(0);
+    static BAR_HWND: AtomicIsize = AtomicIsize::new(0);
+    static CURRENT_ICONS: [AtomicIsize; 2] =
+        [AtomicIsize::new(0), AtomicIsize::new(0)];
+    /// Cached overlay rect (x, y, w, h) packed for change detection.
+    static BAR_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
     static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
     fn trigger_sender() -> &'static Mutex<Option<SyncSender<()>>> {
@@ -282,6 +311,9 @@ mod win {
 
     pub fn run() {
         unsafe {
+            // Per-monitor DPI awareness so overlay coordinates and
+            // font scaling use physical pixels. -4 = PER_MONITOR_AWARE_V2.
+            SetProcessDpiAwarenessContext(-4isize as Handle);
             // Single instance: second launch exits silently.
             let mutex_name = wide_null("Local\\PeripheralBatteryMonitor.SingleInstance");
             let mutex = CreateMutexW(std::ptr::null_mut(), 0, mutex_name.as_ptr());
@@ -338,7 +370,9 @@ mod win {
             std::thread::spawn(move || worker(rx));
 
             tray_add(hwnd);
+            create_bar();
             SetTimer(hwnd, TIMER_ID, POLL_INTERVAL_MS, None);
+            SetTimer(hwnd, TIMER_ID_BAR, BAR_CHECK_MS, None);
 
             // Message loop: blocks in GetMessage, zero idle CPU.
             let mut msg = Msg::default();
@@ -352,9 +386,15 @@ mod win {
             }
 
             tray_delete(hwnd);
-            let icon = CURRENT_ICON.swap(0, Ordering::SeqCst);
-            if icon != 0 {
-                DestroyIcon(icon as Hicon);
+            for slot in &CURRENT_ICONS {
+                let icon = slot.swap(0, Ordering::SeqCst);
+                if icon != 0 {
+                    DestroyIcon(icon as Hicon);
+                }
+            }
+            let bar = BAR_HWND.swap(0, Ordering::SeqCst);
+            if bar != 0 {
+                DestroyWindow(bar as Hwnd);
             }
         }
     }
@@ -366,13 +406,16 @@ mod win {
         lparam: isize,
     ) -> isize {
         if msg == TASKBAR_CREATED_MSG.load(Ordering::SeqCst) && msg != 0 {
-            // Explorer restarted: re-add the tray icon.
+            // Explorer restarted: re-add tray icons, reposition bar.
             tray_add(hwnd);
+            *BAR_RECT.lock().unwrap() = None;
+            refresh_bar(true);
             return 0;
         }
         match msg {
             WM_APP_UPDATE => {
                 update_tray(hwnd);
+                refresh_bar(false);
                 drain_notifications(hwnd);
                 0
             }
@@ -388,6 +431,8 @@ mod win {
             WM_TIMER => {
                 if wparam == TIMER_ID {
                     request_refresh();
+                } else if wparam == TIMER_ID_BAR {
+                    refresh_bar(false);
                 }
                 0
             }
@@ -395,6 +440,7 @@ mod win {
                 match wparam & 0xFFFF {
                     ID_REFRESH => request_refresh(),
                     ID_AUTOSTART => toggle_autostart(),
+                    ID_BAR => toggle_bar(),
                     ID_EXIT => {
                         DestroyWindow(hwnd);
                     }
@@ -408,6 +454,7 @@ mod win {
             }
             WM_DESTROY => {
                 KillTimer(hwnd, TIMER_ID);
+                KillTimer(hwnd, TIMER_ID_BAR);
                 tray_delete(hwnd);
                 PostQuitMessage(0);
                 0
@@ -420,9 +467,9 @@ mod win {
     // Tray icon
     // ------------------------------------------------------------------
 
-    fn tooltip_text() -> String {
+    fn tooltip_text(index: usize) -> String {
         let st = state().lock().unwrap();
-        format!("{} · {}", st.devices[0].short(), st.devices[1].short())
+        st.devices[index].short()
     }
 
     fn fill_wide(dst: &mut [u16], text: &str) {
@@ -432,55 +479,62 @@ mod win {
         dst[n] = 0;
     }
 
-    fn base_notify_data(hwnd: Hwnd) -> NotifyIconDataW {
+    /// Tray icon ids: 1 = keyboard, 2 = mouse.
+    fn base_notify_data(hwnd: Hwnd, id: u32) -> NotifyIconDataW {
         let mut nid = NotifyIconDataW::default();
         nid.cb_size = std::mem::size_of::<NotifyIconDataW>() as u32;
         nid.hwnd = hwnd;
-        nid.id = 1;
+        nid.id = id;
         nid
     }
 
     fn tray_add(hwnd: Hwnd) {
         unsafe {
-            let icon = make_battery_icon();
-            let mut nid = base_notify_data(hwnd);
-            nid.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-            nid.callback_message = WM_APP_TRAY;
-            nid.icon = icon;
-            fill_wide(&mut nid.tip, &tooltip_text());
-            Shell_NotifyIconW(NIM_ADD, &nid);
-            let old = CURRENT_ICON.swap(icon as isize, Ordering::SeqCst);
-            if old != 0 && old != icon as isize {
-                DestroyIcon(old as Hicon);
+            for index in 0..2 {
+                let icon = make_device_icon(index);
+                let mut nid = base_notify_data(hwnd, index as u32 + 1);
+                nid.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                nid.callback_message = WM_APP_TRAY;
+                nid.icon = icon;
+                fill_wide(&mut nid.tip, &tooltip_text(index));
+                Shell_NotifyIconW(NIM_ADD, &nid);
+                let old = CURRENT_ICONS[index].swap(icon as isize, Ordering::SeqCst);
+                if old != 0 && old != icon as isize {
+                    DestroyIcon(old as Hicon);
+                }
             }
         }
     }
 
     fn tray_delete(hwnd: Hwnd) {
         unsafe {
-            let nid = base_notify_data(hwnd);
-            Shell_NotifyIconW(NIM_DELETE, &nid);
+            for index in 0..2 {
+                let nid = base_notify_data(hwnd, index as u32 + 1);
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
         }
     }
 
     fn update_tray(hwnd: Hwnd) {
         unsafe {
-            let icon = make_battery_icon();
-            let mut nid = base_notify_data(hwnd);
-            nid.flags = NIF_ICON | NIF_TIP;
-            nid.icon = icon;
-            fill_wide(&mut nid.tip, &tooltip_text());
-            Shell_NotifyIconW(NIM_MODIFY, &nid);
-            let old = CURRENT_ICON.swap(icon as isize, Ordering::SeqCst);
-            if old != 0 && old != icon as isize {
-                DestroyIcon(old as Hicon);
+            for index in 0..2 {
+                let icon = make_device_icon(index);
+                let mut nid = base_notify_data(hwnd, index as u32 + 1);
+                nid.flags = NIF_ICON | NIF_TIP;
+                nid.icon = icon;
+                fill_wide(&mut nid.tip, &tooltip_text(index));
+                Shell_NotifyIconW(NIM_MODIFY, &nid);
+                let old = CURRENT_ICONS[index].swap(icon as isize, Ordering::SeqCst);
+                if old != 0 && old != icon as isize {
+                    DestroyIcon(old as Hicon);
+                }
             }
         }
     }
 
     fn show_balloon(hwnd: Hwnd, title: &str, body: &str, warning: bool) {
         unsafe {
-            let mut nid = base_notify_data(hwnd);
+            let mut nid = base_notify_data(hwnd, 1);
             nid.flags = NIF_INFO;
             fill_wide(&mut nid.info_title, title);
             fill_wide(&mut nid.info, body);
@@ -531,6 +585,14 @@ mod win {
                 ID_AUTOSTART,
                 wide_null("开机自启").as_ptr(),
             );
+            let bar_flags =
+                MF_STRING | if bar_enabled() { MF_CHECKED } else { 0 };
+            AppendMenuW(
+                menu,
+                bar_flags,
+                ID_BAR,
+                wide_null("任务栏电量条").as_ptr(),
+            );
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             AppendMenuW(menu, MF_STRING, ID_EXIT, wide_null("退出").as_ptr());
 
@@ -548,8 +610,13 @@ mod win {
                 std::ptr::null(),
             );
             DestroyMenu(menu);
+            PostMessageW(hwnd, 0, 0, 0); // WM_NULL: menu dismissal fix
             if cmd != 0 {
-                PostMessageW(hwnd, WM_COMMAND, cmd as usize, 0);
+                // Menu may be owned by the overlay bar; commands are
+                // always handled by the main (message-only) window.
+                let main = MAIN_HWND.load(Ordering::SeqCst);
+                let target = if main != 0 { main as Hwnd } else { hwnd };
+                PostMessageW(target, WM_COMMAND, cmd as usize, 0);
             }
         }
     }
@@ -621,31 +688,19 @@ mod win {
     }
 
     // ------------------------------------------------------------------
-    // GDI battery icon, drawn at runtime (no image resources).
-    // Colour follows the lowest discharging level; blue when everything
-    // readable is charging, grey when nothing is readable.
+    // Dual tray icons (A scheme): keyboard glyph + level number on
+    // one icon, mouse glyph + level number on the other. Drawn at
+    // 32x32 with thick white strokes and a bold number filling the
+    // lower half so digits stay readable at 16-24 px tray size.
+    // Alpha is derived from the drawn pixels (black = transparent),
+    // so the icon blends into the dark taskbar with no square plate.
     // ------------------------------------------------------------------
 
-    fn icon_appearance() -> (u32, u8) {
-        // Returns (COLORREF fill, fill percent 0..=100).
-        let st = state().lock().unwrap();
-        let mut lowest: Option<u8> = None;
-        let mut any_charging = false;
-        for dev in &st.devices {
-            match dev.status {
-                Status::Battery(level) => {
-                    lowest = Some(lowest.map_or(level, |l: u8| l.min(level)));
-                }
-                Status::Charging | Status::Full => any_charging = true,
-                _ => {}
-            }
-        }
-        match lowest {
-            Some(level) if level <= 20 => (rgb(0xE5, 0x39, 0x35), level),
-            Some(level) if level <= 50 => (rgb(0xFB, 0x8C, 0x00), level),
-            Some(level) => (rgb(0x43, 0xA0, 0x47), level),
-            None if any_charging => (rgb(0x1E, 0x88, 0xE5), 100),
-            None => (rgb(0x75, 0x75, 0x75), 0),
+    fn level_color(level: u8) -> u32 {
+        match level {
+            0..=20 => rgb(0xFF, 0x52, 0x52),
+            21..=50 => rgb(0xFF, 0xB3, 0x00),
+            _ => rgb(0x69, 0xF0, 0x6E),
         }
     }
 
@@ -653,51 +708,123 @@ mod win {
         (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
     }
 
-    fn make_battery_icon() -> Hicon {
-        let (fill_color, percent) = icon_appearance();
+    fn make_device_icon(index: usize) -> Hicon {
+        let (text, color) = {
+            let st = state().lock().unwrap();
+            st.devices[index].level_display()
+        };
         unsafe {
             let screen_dc = GetDC(std::ptr::null_mut());
             let dc = CreateCompatibleDC(screen_dc);
-            let bitmap = CreateCompatibleBitmap(screen_dc, 32, 32);
+
+            // 32bpp top-down DIB so we can post-process alpha.
+            let mut bmi = BitmapInfo::default();
+            bmi.header.size = std::mem::size_of::<BitmapInfoHeader>() as u32;
+            bmi.header.width = 32;
+            bmi.header.height = -32;
+            bmi.header.planes = 1;
+            bmi.header.bit_count = 32;
+            bmi.header.compression = 0; // BI_RGB
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(
+                dc,
+                &bmi,
+                0, // DIB_RGB_COLORS
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
+            if bitmap.is_null() || bits.is_null() {
+                DeleteDC(dc);
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return std::ptr::null_mut();
+            }
             let old_bitmap = SelectObject(dc, bitmap);
 
-            // Dark rounded-square background.
-            let bg_brush = CreateSolidBrush(rgb(0x26, 0x32, 0x38));
-            let bg_pen = CreatePen(0, 1, rgb(0x26, 0x32, 0x38));
-            let old_brush = SelectObject(dc, bg_brush);
-            let old_pen = SelectObject(dc, bg_pen);
-            RoundRect(dc, 0, 0, 32, 32, 8, 8);
+            // Black background (= transparent after alpha pass).
+            let black = CreateSolidBrush(0);
+            let old_brush = SelectObject(dc, black);
+            let null_pen = CreatePen(0, 1, 0);
+            let old_pen = SelectObject(dc, null_pen);
+            Rectangle(dc, -1, -1, 33, 33);
+            DeleteObject(black);
+            DeleteObject(null_pen);
 
-            // Battery body outline + terminal nub.
-            let white_brush = CreateSolidBrush(rgb(0xFF, 0xFF, 0xFF));
-            SelectObject(dc, white_brush);
-            RoundRect(dc, 4, 11, 25, 22, 3, 3); // body (white)
-            Rectangle(dc, 25, 14, 28, 19); // nub
-
-            // Inner cavity, then the level fill.
-            let cavity_brush = CreateSolidBrush(rgb(0x26, 0x32, 0x38));
-            SelectObject(dc, cavity_brush);
-            Rectangle(dc, 6, 13, 23, 20);
-            if percent > 0 {
-                let fill_brush = CreateSolidBrush(fill_color);
-                SelectObject(dc, fill_brush);
-                let width = ((17u32 * percent as u32) / 100).max(2) as i32;
-                Rectangle(dc, 6, 13, 6 + width, 20);
-                DeleteObject(fill_brush);
+            // Device glyph, top half, thick white strokes.
+            let white_pen = CreatePen(0, 3, rgb(0xFF, 0xFF, 0xFF));
+            let hollow = GetStockObject(5); // HOLLOW_BRUSH
+            SelectObject(dc, white_pen);
+            SelectObject(dc, hollow);
+            if index == 0 {
+                // Keyboard: wide rounded rect + key dots.
+                RoundRect(dc, 2, 2, 30, 15, 4, 4);
+                let dot_brush = CreateSolidBrush(rgb(0xFF, 0xFF, 0xFF));
+                SelectObject(dc, dot_brush);
+                let dot_pen = CreatePen(0, 1, rgb(0xFF, 0xFF, 0xFF));
+                SelectObject(dc, dot_pen);
+                for row in 0..2 {
+                    for col in 0..5 {
+                        let x = 6 + col * 5;
+                        let y = 5 + row * 5;
+                        Rectangle(dc, x, y, x + 3, y + 3);
+                    }
+                }
+                DeleteObject(dot_brush);
+                DeleteObject(dot_pen);
+            } else {
+                // Mouse: tall rounded rect + wheel line.
+                RoundRect(dc, 10, 1, 23, 16, 9, 9);
+                MoveToEx(dc, 16, 4, std::ptr::null_mut());
+                LineTo(dc, 16, 9);
             }
+            DeleteObject(white_pen);
+
+            // Level number, lower half, bold and as large as fits.
+            let font = CreateFontW(
+                -17,
+                0,
+                0,
+                0,
+                700, // bold
+                0,
+                0,
+                0,
+                0, // DEFAULT_CHARSET
+                0,
+                0,
+                4, // ANTIALIASED_QUALITY
+                0,
+                wide_null("Segoe UI").as_ptr(),
+            );
+            let old_font = SelectObject(dc, font);
+            SetBkMode(dc, 1); // TRANSPARENT
+            SetTextColor(dc, color);
+            let mut rect = Rect { left: 0, top: 14, right: 32, bottom: 32 };
+            let wide = wide_null(&text);
+            DrawTextW(
+                dc,
+                wide.as_ptr(),
+                -1,
+                &mut rect,
+                0x0001 | 0x0020, // DT_CENTER | DT_SINGLELINE
+            );
+            SelectObject(dc, old_font);
+            DeleteObject(font);
 
             SelectObject(dc, old_brush);
             SelectObject(dc, old_pen);
             SelectObject(dc, old_bitmap);
-            DeleteObject(bg_brush);
-            DeleteObject(bg_pen);
-            DeleteObject(white_brush);
-            DeleteObject(cavity_brush);
             DeleteDC(dc);
             ReleaseDC(std::ptr::null_mut(), screen_dc);
 
-            // Opaque mask (all zero bits) since the icon has its own
-            // background square.
+            // Alpha pass: black -> transparent, drawn pixels -> opaque
+            // (anti-aliased edges get proportional alpha).
+            let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, 32 * 32 * 4);
+            for px in pixels.chunks_exact_mut(4) {
+                let m = px[0].max(px[1]).max(px[2]);
+                px[3] = if m < 24 { 0 } else { 255 };
+            }
+
             let mask_bits = [0u8; 32 * 4];
             let mask = CreateBitmap(32, 32, 1, 1, mask_bits.as_ptr() as *const c_void);
             let mut info = IconInfo {
@@ -711,6 +838,409 @@ mod win {
             DeleteObject(mask);
             DeleteObject(bitmap);
             icon
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Taskbar text bar: transparent overlay just left of the
+    // notification area showing both levels as text, e.g.
+    // "键盘 100%  鼠标 56%". Layered window with black colour key;
+    // clicks work (left = refresh + detail, right = same menu).
+    // Position is re-checked every 2 s and only moved when changed;
+    // hidden while a fullscreen app is in the foreground.
+    // ------------------------------------------------------------------
+
+    const SETTINGS_KEY: &str = "Software\\PeripheralBatteryMonitor";
+    const SETTINGS_BAR_VALUE: &str = "TaskbarBar";
+
+    fn bar_enabled() -> bool {
+        unsafe {
+            let mut key: Handle = std::ptr::null_mut();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                wide_null(SETTINGS_KEY).as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut key,
+            ) != ERROR_SUCCESS
+            {
+                return true; // default on
+            }
+            let mut kind = 0u32;
+            let mut value = 1u32;
+            let mut size = 4u32;
+            let ret = RegQueryValueExW(
+                key,
+                wide_null(SETTINGS_BAR_VALUE).as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                &mut value as *mut u32 as *mut u8,
+                &mut size,
+            );
+            RegCloseKey(key);
+            ret != ERROR_SUCCESS || value != 0
+        }
+    }
+
+    fn toggle_bar() {
+        let enable = !bar_enabled();
+        unsafe {
+            let mut key: Handle = std::ptr::null_mut();
+            let mut disposition = 0u32;
+            if RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                wide_null(SETTINGS_KEY).as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_SET_VALUE,
+                std::ptr::null_mut(),
+                &mut key,
+                &mut disposition,
+            ) == ERROR_SUCCESS
+            {
+                let value: u32 = if enable { 1 } else { 0 };
+                RegSetValueExW(
+                    key,
+                    wide_null(SETTINGS_BAR_VALUE).as_ptr(),
+                    0,
+                    REG_DWORD,
+                    &value as *const u32 as *const u8,
+                    4,
+                );
+                RegCloseKey(key);
+            }
+        }
+        *BAR_RECT.lock().unwrap() = None;
+        refresh_bar(true);
+    }
+
+    /// (text, colour, bold) segments for the bar.
+    fn bar_segments() -> Vec<(String, u32, bool)> {
+        let st = state().lock().unwrap();
+        let mut segs = Vec::new();
+        let labels = ["键盘 ", "鼠标 "];
+        for (i, dev) in st.devices.iter().enumerate() {
+            if i > 0 {
+                segs.push(("   ".to_string(), 0, false));
+            }
+            segs.push((labels[i].to_string(), rgb(0xFF, 0xFF, 0xFF), false));
+            let (num, color) = dev.level_display();
+            let text = match dev.status {
+                Status::Charging => {
+                    if num == "--" {
+                        "充电中".to_string()
+                    } else {
+                        format!("{}% 充电", num)
+                    }
+                }
+                Status::Full => "已充满".to_string(),
+                _ => format!("{}%", num),
+            };
+            segs.push((text, color, true));
+        }
+        segs
+    }
+
+    fn bar_fonts(dpi: u32) -> (Handle, Handle) {
+        // 12 pt at the taskbar DPI, matching the clock's size class.
+        let height = -((12 * dpi as i32 + 36) / 72);
+        unsafe {
+            let face = wide_null("Microsoft YaHei UI");
+            let regular = CreateFontW(
+                height, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 4, 0, face.as_ptr(),
+            );
+            let bold = CreateFontW(
+                height, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 4, 0, face.as_ptr(),
+            );
+            (regular, bold)
+        }
+    }
+
+    fn measure_bar_width(dpi: u32) -> i32 {
+        // Cache by segment text + dpi; measuring every 2 s tick with
+        // unchanged text would be wasted GDI work.
+        static CACHE: Mutex<Option<(String, u32, i32)>> = Mutex::new(None);
+        let segs = bar_segments();
+        let key: String = segs.iter().map(|(t, _, _)| t.as_str()).collect();
+        if let Some((k, d, w)) = CACHE.lock().unwrap().as_ref() {
+            if *k == key && *d == dpi {
+                return *w;
+            }
+        }
+        let width = unsafe {
+            let dc = GetDC(std::ptr::null_mut());
+            let (regular, bold) = bar_fonts(dpi);
+            let mut total = 0i32;
+            for (text, _, is_bold) in &segs {
+                let old = SelectObject(dc, if *is_bold { bold } else { regular });
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                let mut size = Size::default();
+                GetTextExtentPoint32W(dc, wide.as_ptr(), wide.len() as i32, &mut size);
+                total += size.cx;
+                SelectObject(dc, old);
+            }
+            DeleteObject(regular);
+            DeleteObject(bold);
+            ReleaseDC(std::ptr::null_mut(), dc);
+            // Horizontal padding, DPI-scaled.
+            total + (16 * dpi as i32) / 96
+        };
+        *CACHE.lock().unwrap() = Some((key, dpi, width));
+        width
+    }
+
+    fn create_bar() {
+        unsafe {
+            let class_name = wide_null("PeripheralBatteryMonitorBar");
+            let instance = GetModuleHandleW(std::ptr::null());
+            let wc = WndClassExW {
+                cb_size: std::mem::size_of::<WndClassExW>() as u32,
+                style: 0,
+                wnd_proc: Some(bar_wnd_proc),
+                cls_extra: 0,
+                wnd_extra: 0,
+                instance,
+                icon: std::ptr::null_mut(),
+                cursor: LoadCursorW(std::ptr::null_mut(), 32512 as *const u16),
+                background: std::ptr::null_mut(),
+                menu_name: std::ptr::null(),
+                class_name: class_name.as_ptr(),
+                icon_small: std::ptr::null_mut(),
+            };
+            if RegisterClassExW(&wc) == 0 {
+                return;
+            }
+            // WS_POPUP | WS_VISIBLE handled via ShowWindow in
+            // refresh_bar; ex-styles: topmost, tool window (no taskbar
+            // button / Alt-Tab), layered (colour-key transparency),
+            // no-activate (clicks don't steal focus).
+            let hwnd = CreateWindowExW(
+                0x0000_0008 | 0x0000_0080 | 0x0008_0000 | 0x0800_0000,
+                class_name.as_ptr(),
+                wide_null("peripheral-battery-monitor bar").as_ptr(),
+                0x8000_0000, // WS_POPUP
+                0,
+                0,
+                10,
+                10,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            // Black pixels become transparent.
+            SetLayeredWindowAttributes(hwnd, 0, 255, 0x0000_0001); // LWA_COLORKEY
+            BAR_HWND.store(hwnd as isize, Ordering::SeqCst);
+            refresh_bar(true);
+        }
+    }
+
+    fn fullscreen_foreground() -> bool {
+        unsafe {
+            // Shell notification state: D3D fullscreen / presentation.
+            let mut state = 0i32;
+            if SHQueryUserNotificationState(&mut state) == 0
+                && (state == 3 || state == 4)
+            {
+                return true;
+            }
+            let fg = GetForegroundWindow();
+            if fg.is_null()
+                || fg == GetDesktopWindow()
+                || fg == GetShellWindow()
+                || fg as isize == BAR_HWND.load(Ordering::SeqCst)
+            {
+                return false;
+            }
+            // Foreground window covering its whole monitor = fullscreen
+            // (games, video). Maximised windows leave the taskbar
+            // strip uncovered, so they don't match.
+            let mut rect = Rect::default();
+            if GetWindowRect(fg, &mut rect) == 0 {
+                return false;
+            }
+            let monitor = MonitorFromWindow(fg, 2); // MONITOR_DEFAULTTONEAREST
+            if monitor.is_null() {
+                return false;
+            }
+            let mut info = MonitorInfo::default();
+            info.size = std::mem::size_of::<MonitorInfo>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return false;
+            }
+            let m = info.monitor_rect;
+            rect.left <= m.left
+                && rect.top <= m.top
+                && rect.right >= m.right
+                && rect.bottom >= m.bottom
+        }
+    }
+
+    /// Position/show/hide the bar. Cheap when nothing changed: the
+    /// 2 s timer only moves the window if the computed rect differs.
+    fn refresh_bar(force: bool) {
+        let bar = BAR_HWND.load(Ordering::SeqCst);
+        if bar == 0 {
+            return;
+        }
+        let bar = bar as Hwnd;
+        unsafe {
+            if !bar_enabled() || fullscreen_foreground() {
+                if IsWindowVisible(bar) != 0 {
+                    ShowWindow(bar, 0); // SW_HIDE
+                    *BAR_RECT.lock().unwrap() = None;
+                }
+                return;
+            }
+            let taskbar = FindWindowW(wide_null("Shell_TrayWnd").as_ptr(), std::ptr::null());
+            if taskbar.is_null() {
+                return;
+            }
+            let mut tb = Rect::default();
+            if GetWindowRect(taskbar, &mut tb) == 0 {
+                return;
+            }
+            let dpi = {
+                let d = GetDpiForWindow(taskbar);
+                if d == 0 { 96 } else { d }
+            };
+            // Vertical taskbar or auto-hide collapsed strip: no room
+            // for a horizontal text bar; tray icons remain.
+            if tb.right - tb.left < tb.bottom - tb.top
+                || tb.bottom - tb.top < (24 * dpi as i32) / 96
+            {
+                if IsWindowVisible(bar) != 0 {
+                    ShowWindow(bar, 0);
+                    *BAR_RECT.lock().unwrap() = None;
+                }
+                return;
+            }
+            // Right edge: just left of the notification area so tray
+            // icons / clock are never covered.
+            let notify = FindWindowExW(
+                taskbar,
+                std::ptr::null_mut(),
+                wide_null("TrayNotifyWnd").as_ptr(),
+                std::ptr::null(),
+            );
+            let gap = (8 * dpi as i32) / 96;
+            let right = if notify.is_null() {
+                tb.right - (220 * dpi as i32) / 96
+            } else {
+                let mut nr = Rect::default();
+                if GetWindowRect(notify, &mut nr) == 0 {
+                    return;
+                }
+                nr.left - gap
+            };
+            let width = measure_bar_width(dpi);
+            let height = tb.bottom - tb.top;
+            let x = (right - width).max(tb.left);
+            let rect = (x, tb.top, width, height);
+
+            let changed = {
+                let mut cache = BAR_RECT.lock().unwrap();
+                let changed = *cache != Some(rect);
+                *cache = Some(rect);
+                changed
+            };
+            if changed || force || IsWindowVisible(bar) == 0 {
+                SetWindowPos(
+                    bar,
+                    -1isize as Hwnd, // HWND_TOPMOST
+                    rect.0,
+                    rect.1,
+                    rect.2,
+                    rect.3,
+                    0x0010 | 0x0040, // SWP_NOACTIVATE | SWP_SHOWWINDOW
+                );
+                InvalidateRect(bar, std::ptr::null(), 1);
+            }
+        }
+    }
+
+    fn paint_bar(hwnd: Hwnd) {
+        unsafe {
+            let mut ps = PaintStruct::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            if dc.is_null() {
+                return;
+            }
+            let mut client = Rect::default();
+            GetClientRect(hwnd, &mut client);
+
+            // Black fill = transparent via the colour key.
+            let black = CreateSolidBrush(0);
+            FillRect(dc, &client, black);
+            DeleteObject(black);
+
+            let taskbar = FindWindowW(wide_null("Shell_TrayWnd").as_ptr(), std::ptr::null());
+            let dpi = if taskbar.is_null() {
+                96
+            } else {
+                let d = GetDpiForWindow(taskbar);
+                if d == 0 { 96 } else { d }
+            };
+            let (regular, bold) = bar_fonts(dpi);
+            SetBkMode(dc, 1); // TRANSPARENT
+            let mut x = client.left + (8 * dpi as i32) / 96;
+            for (text, color, is_bold) in bar_segments() {
+                let old = SelectObject(dc, if is_bold { bold } else { regular });
+                SetTextColor(dc, color);
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                let mut size = Size::default();
+                GetTextExtentPoint32W(dc, wide.as_ptr(), wide.len() as i32, &mut size);
+                let mut rect = Rect {
+                    left: x,
+                    top: client.top,
+                    right: x + size.cx + 2,
+                    bottom: client.bottom,
+                };
+                DrawTextW(
+                    dc,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    &mut rect,
+                    0x0020 | 0x0004, // DT_SINGLELINE | DT_VCENTER
+                );
+                x += size.cx;
+                SelectObject(dc, old);
+            }
+            DeleteObject(regular);
+            DeleteObject(bold);
+            EndPaint(hwnd, &ps);
+        }
+    }
+
+    unsafe extern "system" fn bar_wnd_proc(
+        hwnd: Hwnd,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        match msg {
+            WM_PAINT => {
+                paint_bar(hwnd);
+                0
+            }
+            WM_ERASEBKGND => 1,
+            WM_LBUTTONUP => {
+                request_refresh();
+                let main = MAIN_HWND.load(Ordering::SeqCst);
+                if main != 0 {
+                    show_detail_balloon(main as Hwnd);
+                }
+                0
+            }
+            WM_RBUTTONUP | WM_CONTEXTMENU => {
+                show_menu(hwnd);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
 
@@ -1336,6 +1866,65 @@ mod win {
         color_bitmap: Handle,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Size {
+        cx: i32,
+        cy: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct PaintStruct {
+        hdc: Handle,
+        erase: i32,
+        paint_rect: Rect,
+        restore: i32,
+        inc_update: i32,
+        reserved: [u8; 32],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BitmapInfoHeader {
+        size: u32,
+        width: i32,
+        height: i32,
+        planes: u16,
+        bit_count: u16,
+        compression: u32,
+        size_image: u32,
+        x_pels_per_meter: i32,
+        y_pels_per_meter: i32,
+        clr_used: u32,
+        clr_important: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BitmapInfo {
+        header: BitmapInfoHeader,
+        colors: [u32; 1],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct MonitorInfo {
+        size: u32,
+        monitor_rect: Rect,
+        work_rect: Rect,
+        flags: u32,
+    }
+
     #[link(name = "setupapi")]
     extern "system" {
         fn SetupDiGetClassDevsW(
@@ -1374,6 +1963,7 @@ mod win {
     #[link(name = "shell32")]
     extern "system" {
         fn Shell_NotifyIconW(message: u32, data: *const NotifyIconDataW) -> i32;
+        fn SHQueryUserNotificationState(state: *mut i32) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -1400,6 +1990,17 @@ mod win {
             kind: u32,
             data: *const u8,
             data_size: u32,
+        ) -> i32;
+        fn RegCreateKeyExW(
+            key: Handle,
+            sub_key: *const u16,
+            reserved: u32,
+            class: *const u16,
+            options: u32,
+            desired: u32,
+            security_attributes: *mut c_void,
+            result: *mut Handle,
+            disposition: *mut u32,
         ) -> i32;
         fn RegDeleteValueW(key: Handle, value_name: *const u16) -> i32;
         fn RegCloseKey(key: Handle) -> i32;
@@ -1450,12 +2051,64 @@ mod win {
         fn ReleaseDC(hwnd: Hwnd, dc: Handle) -> i32;
         fn CreateIconIndirect(icon_info: *mut IconInfo) -> Hicon;
         fn DestroyIcon(icon: Hicon) -> i32;
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> Hwnd;
+        fn FindWindowExW(
+            parent: Hwnd,
+            child_after: Hwnd,
+            class_name: *const u16,
+            window_name: *const u16,
+        ) -> Hwnd;
+        fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        fn GetForegroundWindow() -> Hwnd;
+        fn GetDesktopWindow() -> Hwnd;
+        fn GetShellWindow() -> Hwnd;
+        fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Handle;
+        fn GetMonitorInfoW(monitor: Handle, info: *mut MonitorInfo) -> i32;
+        fn SetWindowPos(
+            hwnd: Hwnd,
+            insert_after: Hwnd,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            flags: u32,
+        ) -> i32;
+        fn ShowWindow(hwnd: Hwnd, cmd_show: i32) -> i32;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
+        fn BeginPaint(hwnd: Hwnd, paint: *mut PaintStruct) -> Handle;
+        fn EndPaint(hwnd: Hwnd, paint: *const PaintStruct) -> i32;
+        fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
+        fn SetLayeredWindowAttributes(
+            hwnd: Hwnd,
+            color_key: u32,
+            alpha: u8,
+            flags: u32,
+        ) -> i32;
+        fn GetDpiForWindow(hwnd: Hwnd) -> u32;
+        fn SetProcessDpiAwarenessContext(value: Handle) -> i32;
+        fn LoadCursorW(instance: Handle, cursor_name: *const u16) -> Handle;
+        fn DrawTextW(
+            dc: Handle,
+            text: *const u16,
+            count: i32,
+            rect: *mut Rect,
+            format: u32,
+        ) -> i32;
+        fn GetTextExtentPoint32W(
+            dc: Handle,
+            text: *const u16,
+            count: i32,
+            size: *mut Size,
+        ) -> i32;
+        fn SetBkMode(dc: Handle, mode: i32) -> i32;
+        fn SetTextColor(dc: Handle, color: u32) -> u32;
     }
 
     #[link(name = "gdi32")]
     extern "system" {
         fn CreateCompatibleDC(dc: Handle) -> Handle;
-        fn CreateCompatibleBitmap(dc: Handle, width: i32, height: i32) -> Handle;
         fn CreateBitmap(
             width: i32,
             height: i32,
@@ -1478,6 +2131,33 @@ mod win {
             height: i32,
         ) -> i32;
         fn Rectangle(dc: Handle, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+        fn CreateFontW(
+            height: i32,
+            width: i32,
+            escapement: i32,
+            orientation: i32,
+            weight: i32,
+            italic: u32,
+            underline: u32,
+            strike_out: u32,
+            char_set: u32,
+            out_precision: u32,
+            clip_precision: u32,
+            quality: u32,
+            pitch_and_family: u32,
+            face_name: *const u16,
+        ) -> Handle;
+        fn CreateDIBSection(
+            dc: Handle,
+            bitmap_info: *const BitmapInfo,
+            usage: u32,
+            bits: *mut *mut c_void,
+            section: Handle,
+            offset: u32,
+        ) -> Handle;
+        fn GetStockObject(object: i32) -> Handle;
+        fn MoveToEx(dc: Handle, x: i32, y: i32, point: *mut Point) -> i32;
+        fn LineTo(dc: Handle, x: i32, y: i32) -> i32;
     }
 
     extern "system" {
